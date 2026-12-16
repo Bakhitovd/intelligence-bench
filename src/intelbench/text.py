@@ -1,0 +1,135 @@
+"""Generate and score GSM8K CoT and GPQA Diamond final answers."""
+
+import asyncio
+from collections import Counter
+import os
+import re
+import time
+
+import httpx
+
+from .core import GSM8K, fingerprint, read_json, write_json
+from .data import text_cases
+
+
+def score_gsm8k(final, target, recipe):
+    """Apply the pinned lm-eval regex filters and numeric normalization."""
+    for stop in recipe["generation_kwargs"]["until"]:
+        final = final.split(stop, 1)[0]
+    metric = recipe["metric_list"][0]
+
+    def normalize(text):
+        for expression in metric["regexes_to_ignore"]:
+            text = re.sub(expression, "", text)
+        return text.lower() if metric["ignore_case"] else text
+
+    scores = {}
+    for pipeline in recipe["filter_list"]:
+        regex, selector = pipeline["filter"]
+        if regex["function"] != "regex" or selector["function"] != "take_first":
+            raise ValueError("Unexpected GSM8K filter pipeline")
+        matches = re.findall(regex["regex_pattern"], final)
+        value = matches[regex.get("group_select", 0)] if matches else "[invalid]"
+        if isinstance(value, tuple):
+            value = next((group for group in value if group), "[invalid]")
+        scores[pipeline["name"]] = normalize(value.strip()) == normalize(target)
+    return scores
+
+
+def score_gpqa(final, answer):
+    letters = re.findall(r"(?i)answer is\s*\(?([A-D])\b", final.replace("*", ""))
+    return {"accuracy": bool(letters and letters[-1].upper() == answer)}
+
+
+def result_fields(response, max_tokens):
+    choice = response["choices"][0]
+    if len(response["choices"]) != 1 or choice.get("finish_reason") not in {"stop", "length", "repetition"}:
+        raise ValueError("Expected one completed text choice")
+    final = choice["message"].get("content")
+    if final is not None and not isinstance(final, str):
+        raise ValueError("Expected string content from the endpoint")
+    usage = response.get("usage") or {}
+    completion = usage.get("completion_tokens")
+    reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if completion is not None and (type(completion) is not int or not 0 <= completion <= max_tokens):
+        raise ValueError("Invalid completion token count")
+    if reasoning is not None and (type(reasoning) is not int or completion is None or not 0 <= reasoning <= completion):
+        raise ValueError("Invalid reasoning token count")
+    return final or "", choice["finish_reason"], completion, reasoning
+
+
+def run_text(suite, source, settings, endpoint, model, timeout, limit, output):
+    cases, recipe = text_cases(source, suite)
+    if limit is not None:
+        cases = cases[:limit]
+    output.mkdir(exist_ok=True)
+    records = asyncio.run(generate(suite, cases, recipe, settings, endpoint, model, timeout, output))
+    counts = Counter()
+    for record in records:
+        for metric, correct in record["scores"].items():
+            counts[metric] += correct
+    length_stops = [row for row in records if row["finish"] == "length"]
+    return {
+        "evaluated": len(records),
+        "metrics": {key: {"correct": count, "total": len(records), "score": count / len(records)}
+                    for key, count in counts.items()},
+        "finish_reasons": dict(Counter(row["finish"] for row in records)),
+        "length_stops": len(length_stops),
+        "empty_final_at_length_stop": sum(row["final_empty"] for row in length_stops),
+        "at_requested_limit": sum(row["completion_tokens"] == settings["max_tokens"] for row in length_stops),
+        "reasoning_tokens_reported": sum(row["reasoning_tokens"] is not None for row in records),
+        "responses_with_reasoning": sum((row["reasoning_tokens"] or 0) > 0 for row in records),
+        "returned_model_ids": sorted({row["response"]["model"] for row in records if row["response"].get("model")}),
+    }
+
+
+async def generate(suite, cases, recipe, settings, endpoint, model, timeout, output):
+    token = os.environ.get("INTELBENCH_API_KEY")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    sampling = {key: value for key, value in settings.items() if key != "concurrency" and value is not None}
+
+    async with httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(timeout, connect=min(timeout, 10))) as client:
+        async def evaluate(case):
+            item, prompt, answer = case
+            payload = {"model": model, "messages": [{"role": "user", "content": prompt}], **sampling}
+            signature = fingerprint(payload)
+            filename = output / f"{item}.json"
+            if filename.is_file():
+                record = read_json(filename)
+                if record["signature"] != signature or record["id"] != item:
+                    raise ValueError(f"Cached response signature mismatch for {suite}/{item}")
+                return record
+            start = time.monotonic()
+            try:
+                response = await client.post(endpoint + "/chat/completions", json=payload)
+                response.raise_for_status()
+                raw = response.json()
+                final, finish, completion, reasoning = result_fields(raw, settings["max_tokens"])
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+                status = f" (HTTP {exc.response.status_code})" if isinstance(exc, httpx.HTTPStatusError) else ""
+                raise ValueError(f"{suite}/{item} failed: {exc.__class__.__name__}{status}") from None
+            record = {
+                "id": item, "signature": signature, "finish": finish,
+                "completion_tokens": completion, "reasoning_tokens": reasoning,
+                "final_empty": not final.strip(), "response": raw, "seconds": time.monotonic() - start,
+                "scores": score_gsm8k(final, answer, recipe) if suite == GSM8K else score_gpqa(final, answer),
+            }
+            write_json(filename, record)
+            return record
+
+        records = []
+        remaining = iter(cases)
+
+        async def worker():
+            for case in remaining:
+                records.append(await evaluate(case))
+                if len(records) % 50 == 0:
+                    print(f"{suite} recorded {len(records)}/{len(cases)}", flush=True)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(len(cases), settings["concurrency"])):
+                    group.create_task(worker())
+        except* (ValueError, OSError) as error:
+            raise error.exceptions[0] from None
+    return records
