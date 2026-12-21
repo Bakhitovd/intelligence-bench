@@ -5,11 +5,12 @@ from collections import Counter
 import json
 import os
 import re
+import sys
 import time
 
 import httpx
 
-from .core import GSM8K, fingerprint, read_json, write_json
+from .core import GSM8K, fingerprint, now, read_json, write_json
 from .data import text_cases
 
 
@@ -42,7 +43,7 @@ def score_gpqa(final, answer):
     return {"accuracy": bool(letters and letters[-1].upper() == answer)}
 
 
-class StreamError(ValueError):
+class CompletionError(ValueError):
     """A protocol failure with a safe message for the CLI."""
 
 
@@ -59,27 +60,27 @@ async def events(response):
         if field == "data":
             data.append(value.removeprefix(" "))
         elif field == "event" and value.strip() == "error":
-            raise StreamError("Endpoint reported a streaming error")
+            raise CompletionError("Endpoint reported a streaming error")
 
 
 async def read_stream(response):
     """Reconstruct a single text completion, including the optional trailing usage event."""
     if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
-        raise StreamError("Expected an SSE chat completion")
+        raise CompletionError("Expected an SSE chat completion")
     raw = {"object": "chat.completion"}
     parts = {"content": [], "reasoning": [], "reasoning_content": []}
     finish = None
     async for event in events(response):
         if event.strip() == "[DONE]":
             if not finish:
-                raise StreamError("Missing finish reason")
+                raise CompletionError("Missing finish reason")
             message = {"role": "assistant", "content": None}
             message.update({key: "".join(values) for key, values in parts.items() if values})
             raw["choices"] = [{"index": 0, "message": message, "finish_reason": finish}]
             return raw
         chunk = json.loads(event)
         if not isinstance(chunk, dict) or chunk.get("error"):
-            raise StreamError("Invalid completion chunk")
+            raise CompletionError("Invalid completion chunk")
         for key in ("id", "created", "model", "system_fingerprint", "usage"):
             if chunk.get(key) is not None:
                 raw[key] = chunk[key]
@@ -87,20 +88,20 @@ async def read_stream(response):
         if choices == []:
             continue
         if finish or not isinstance(choices, list) or len(choices) != 1:
-            raise StreamError("Expected one streamed choice")
+            raise CompletionError("Expected one streamed choice")
         choice = choices[0]
         if not isinstance(choice, dict) or choice.get("index", 0) != 0:
-            raise StreamError("Unexpected choice index")
+            raise CompletionError("Unexpected choice index")
         delta = choice.get("delta")
         if not isinstance(delta, dict) or delta.get("tool_calls"):
-            raise StreamError("Expected a text delta")
+            raise CompletionError("Expected a text delta")
         for key, values in parts.items():
             if delta.get(key) is not None:
                 if not isinstance(delta[key], str):
-                    raise StreamError("Invalid text fragment")
+                    raise CompletionError("Invalid text fragment")
                 values.append(delta[key])
         finish = choice.get("finish_reason")
-    raise StreamError("Stream ended before [DONE]")
+    raise CompletionError("Stream ended before [DONE]")
 
 
 def result_fields(response, max_tokens):
@@ -133,6 +134,7 @@ def run_text(suite, source, settings, endpoint, model, timeout, limit, output, *
     length_stops = [row for row in records if row["finish"] == "length"]
     return {
         "evaluated": len(records),
+        "gateway_retries": sum(len(row.get("gateway_failures", [])) for row in records),
         "metrics": {key: {"correct": count, "total": len(records), "score": count / len(records)}
                     for key, count in counts.items()},
         "finish_reasons": dict(Counter(row["finish"] for row in records)),
@@ -143,6 +145,40 @@ def run_text(suite, source, settings, endpoint, model, timeout, limit, output, *
         "responses_with_reasoning": sum((row["reasoning_tokens"] or 0) > 0 for row in records),
         "returned_model_ids": sorted({row["response"]["model"] for row in records if row["response"].get("model")}),
     }
+
+
+RETRY_DELAYS = (2, 5, 15)
+
+
+async def request_completion(client, url, payload, case):
+    """Retry transient gateway failures before any completion has been received."""
+    failures = []
+    while True:
+        try:
+            if payload.get("stream"):
+                async with client.stream("POST", url, json=payload) as response:
+                    response.raise_for_status()
+                    return await read_stream(response), failures
+            response = await client.post(url, json=payload)
+            response.raise_for_status()
+            return response.json(), failures
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status not in {502, 503, 504, 524}:
+                raise
+            ray = exc.response.headers.get("cf-ray", "")
+            failure = {"utc": now(), "status": status}
+            if re.fullmatch(r"[0-9A-Fa-f]+(?:-[A-Za-z]+)?", ray):
+                failure["cf_ray"] = ray
+            failures.append(failure)
+        detail = f"HTTP {status} at {failure['utc']}"
+        if "cf_ray" in failure:
+            detail += f" CF-Ray {ray}"
+        if len(failures) > len(RETRY_DELAYS):
+            raise CompletionError(f"{detail}, exhausted {len(RETRY_DELAYS)} retries. Repeat with --resume.")
+        delay = RETRY_DELAYS[len(failures) - 1]
+        print(f"{case} {detail}, retry {len(failures)}/{len(RETRY_DELAYS)} in {delay}s", file=sys.stderr, flush=True)
+        await asyncio.sleep(delay)
 
 
 async def generate(suite, cases, recipe, settings, endpoint, model, timeout, output, *, stream=False):
@@ -166,17 +202,9 @@ async def generate(suite, cases, recipe, settings, endpoint, model, timeout, out
                 return record
             start = time.monotonic()
             try:
-                url = endpoint + "/chat/completions"
-                if stream:
-                    async with client.stream("POST", url, json=payload) as response:
-                        response.raise_for_status()
-                        raw = await read_stream(response)
-                else:
-                    response = await client.post(url, json=payload)
-                    response.raise_for_status()
-                    raw = response.json()
+                raw, failures = await request_completion(client, endpoint + "/chat/completions", payload, f"{suite}/{item}")
                 final, finish, completion, reasoning = result_fields(raw, settings["max_tokens"])
-            except StreamError as exc:
+            except CompletionError as exc:
                 raise ValueError(f"{suite}/{item} failed: {exc}") from None
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
                 status = f" (HTTP {exc.response.status_code})" if isinstance(exc, httpx.HTTPStatusError) else ""
@@ -187,6 +215,8 @@ async def generate(suite, cases, recipe, settings, endpoint, model, timeout, out
                 "final_empty": not final.strip(), "response": raw, "seconds": time.monotonic() - start,
                 "scores": score_gsm8k(final, answer, recipe) if suite == GSM8K else score_gpqa(final, answer),
             }
+            if failures:
+                record["gateway_failures"] = failures
             write_json(filename, record)
             return record
 

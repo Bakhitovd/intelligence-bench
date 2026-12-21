@@ -42,6 +42,12 @@ class LocalEndpointTest(unittest.TestCase):
                 if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != f"Bearer {keys.get(model)}":
                     self.send_error(401)
                     return
+                if stream and not calls["gateway"] and body["messages"][-1].get("content") == gsm[0][1]:
+                    calls["gateway"] += 1
+                    self.send_response(502)
+                    self.send_header("CF-Ray", "abcd1234-ATL")
+                    self.end_headers()
+                    return
                 calls["http"] += 1
                 if "complete_response" in body:
                     calls["leaked_parameter"] += 1
@@ -145,6 +151,10 @@ class LocalEndpointTest(unittest.TestCase):
             self.assertTrue(document["complete"])
             self.assertEqual(set(document["suites"]), {GSM8K, GPQA, AIRLINE})
             self.assertTrue(all(suite["selection"] == "prefix-smoke" for suite in document["suites"].values()))
+            self.assertEqual(document["suites"][GSM8K]["gateway_retries"], int(stream))
+            if stream:
+                self.assertIn("CF-Ray abcd1234-ATL", first.stderr)
+                self.assertEqual(calls["gateway"], 1)
             self.assertEqual(document["suites"][GSM8K]["metrics"]["strict-match"]["correct"], 1)
             self.assertEqual(document["suites"][GPQA]["metrics"]["accuracy"]["correct"], 1)
             self.assertEqual(calls["tools"], 1)

@@ -1,9 +1,10 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 
-from intelbench.text import read_stream, result_fields
+from intelbench.text import request_completion, read_stream, result_fields
 
 
 def event(delta, finish=None):
@@ -27,3 +28,19 @@ class StreamTest(unittest.IsolatedAsyncioTestCase):
         raw = await read_stream(response(body))
         self.assertEqual(result_fields(raw, 100), ("", "length", None, None))
         self.assertEqual(raw["choices"][0]["message"]["reasoning"], "The answer is B")
+
+    async def test_gateway_retries_are_bounded(self):
+        for status, attempts in [(502, 4), (503, 4), (504, 4), (524, 4), (401, 1)]:
+            requests = []
+
+            def respond(request):
+                requests.append(request.content)
+                return httpx.Response(status)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                with patch("intelbench.text.asyncio.sleep") as sleep:
+                    error = httpx.HTTPStatusError if status == 401 else ValueError
+                    with self.assertRaises(error):
+                        await request_completion(client, "http://localhost/chat/completions", {"seed": 42}, "case")
+                    self.assertEqual(sleep.await_count, attempts - 1)
+                    self.assertEqual(requests, [b'{"seed":42}'] * attempts)
