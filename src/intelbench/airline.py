@@ -16,9 +16,12 @@ def configure(cache):
     os.environ.setdefault("LOGURU_LEVEL", "WARNING")
 
 
-def parameters(settings, endpoint, timeout, token_variable, simulator=False):
+def parameters(settings, endpoint, timeout, token_variable, simulator=False, *, stream=False):
     prefix = "simulator_" if simulator else ""
     args = {key: settings[prefix + key] for key in ("temperature", "top_p", "max_tokens")}
+    if stream:
+        # LiteLLM joins streamed content and tool-call fragments before tau receives the turn.
+        args.update(stream=True, stream_options={"include_usage": True}, complete_response=True)
     extra = {}
     if (reasoning := settings[prefix + "reasoning_effort"]) is not None:
         extra = {"reasoning_effort": reasoning, "chat_template_kwargs": {"clear_thinking": True}}
@@ -66,7 +69,7 @@ def score_airline(results, tasks):
     }
 
 
-def run_airline(source, settings, endpoint, model, simulator, timeout, limit, output):
+def run_airline(source, settings, endpoint, model, simulator, timeout, limit, output, *, stream=False):
     configure(source)
     try:
         from tau2.data_model.simulation import TextRunConfig
@@ -91,9 +94,9 @@ def run_airline(source, settings, endpoint, model, simulator, timeout, limit, ou
     ) else "INTELBENCH_API_KEY"
     config = TextRunConfig(
         domain="airline", agent="llm_agent", user="user_simulator", num_trials=1,
-        llm_agent=f"openai/{model}", llm_args_agent=parameters(settings, endpoint, timeout, "INTELBENCH_API_KEY"),
+        llm_agent=f"openai/{model}", llm_args_agent=parameters(settings, endpoint, timeout, "INTELBENCH_API_KEY", stream=stream),
         llm_user=f"openai/{simulator['model']}",
-        llm_args_user=parameters(settings, simulator["endpoint"], timeout, simulator_key, simulator=True),
+        llm_args_user=parameters(settings, simulator["endpoint"], timeout, simulator_key, simulator=True, stream=stream),
         max_steps=settings["max_steps"], seed=settings["seed"], max_concurrency=settings["concurrency"],
         log_level="WARNING", auto_resume=True,
     )

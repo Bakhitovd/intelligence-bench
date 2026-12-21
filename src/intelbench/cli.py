@@ -43,6 +43,7 @@ def parse():
     run.add_argument("--simulator-revision", help="Airline user checkpoint revision")
     run.add_argument("--set", metavar="SUITE.KEY=VALUE", action="append", default=[],
                      help="override a suite setting, use JSON null to omit reasoning_effort")
+    run.add_argument("--stream", action="store_true", help="stream chat completions for all suites and the Airline simulator")
     run.add_argument("--timeout", type=positive, help="per request timeout in seconds")
     run.add_argument("--limit", type=positive, help="evaluate the first N cases per suite as a smoke run")
     run.add_argument("--output", type=Path, help="run directory, required unless using --plan")
@@ -92,7 +93,7 @@ def make_manifest(args, suites):
     return {
         "schema_version": 1, "runner_sha256": source_fingerprint(), "python": platform.python_version(),
         "model": model, "simulator": simulator, "suites": suites, "dependency_versions": versions,
-        "protocols": protocols, "limit": args.limit,
+        "protocols": protocols, "limit": args.limit, "stream": args.stream,
         "timeouts_seconds": {suite: args.timeout or (1800 if suite == AIRLINE else 14400) for suite in suites},
     }
 
@@ -128,10 +129,10 @@ def run(args, suites):
             timeout = manifest["timeouts_seconds"][suite]
             if suite == AIRLINE:
                 score = run_airline(args.data_dir.resolve(), protocol["settings"], manifest["model"]["endpoint"],
-                                    args.model, manifest["simulator"], timeout, args.limit, output / suite)
+                                    args.model, manifest["simulator"], timeout, args.limit, output / suite, stream=args.stream)
             else:
                 score = run_text(suite, args.data_dir, protocol["settings"], manifest["model"]["endpoint"],
-                                 args.model, timeout, args.limit, output / suite)
+                                 args.model, timeout, args.limit, output / suite, stream=args.stream)
             if score["evaluated"] != protocol["expected"]:
                 raise ValueError(f"Wrong number of scored cases for {suite}")
             summary = {**score, "suite": suite, "selection": protocol["selection"], "protocol_id": protocol["protocol_id"]}

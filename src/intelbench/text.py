@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+import json
 import os
 import re
 import time
@@ -41,6 +42,67 @@ def score_gpqa(final, answer):
     return {"accuracy": bool(letters and letters[-1].upper() == answer)}
 
 
+class StreamError(ValueError):
+    """A protocol failure with a safe message for the CLI."""
+
+
+async def events(response):
+    """HTTPX handles UTF-8 and line breaks across network reads."""
+    data = []
+    async for line in response.aiter_lines():
+        if not line:
+            if data:
+                yield "\n".join(data)
+                data.clear()
+            continue
+        field, _, value = line.partition(":")
+        if field == "data":
+            data.append(value.removeprefix(" "))
+        elif field == "event" and value.strip() == "error":
+            raise StreamError("Endpoint reported a streaming error")
+
+
+async def read_stream(response):
+    """Reconstruct a single text completion, including the optional trailing usage event."""
+    if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
+        raise StreamError("Expected an SSE chat completion")
+    raw = {"object": "chat.completion"}
+    parts = {"content": [], "reasoning": [], "reasoning_content": []}
+    finish = None
+    async for event in events(response):
+        if event.strip() == "[DONE]":
+            if not finish:
+                raise StreamError("Missing finish reason")
+            message = {"role": "assistant", "content": None}
+            message.update({key: "".join(values) for key, values in parts.items() if values})
+            raw["choices"] = [{"index": 0, "message": message, "finish_reason": finish}]
+            return raw
+        chunk = json.loads(event)
+        if not isinstance(chunk, dict) or chunk.get("error"):
+            raise StreamError("Invalid completion chunk")
+        for key in ("id", "created", "model", "system_fingerprint", "usage"):
+            if chunk.get(key) is not None:
+                raw[key] = chunk[key]
+        choices = chunk["choices"]
+        if choices == []:
+            continue
+        if finish or not isinstance(choices, list) or len(choices) != 1:
+            raise StreamError("Expected one streamed choice")
+        choice = choices[0]
+        if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+            raise StreamError("Unexpected choice index")
+        delta = choice.get("delta")
+        if not isinstance(delta, dict) or delta.get("tool_calls"):
+            raise StreamError("Expected a text delta")
+        for key, values in parts.items():
+            if delta.get(key) is not None:
+                if not isinstance(delta[key], str):
+                    raise StreamError("Invalid text fragment")
+                values.append(delta[key])
+        finish = choice.get("finish_reason")
+    raise StreamError("Stream ended before [DONE]")
+
+
 def result_fields(response, max_tokens):
     choice = response["choices"][0]
     if len(response["choices"]) != 1 or choice.get("finish_reason") not in {"stop", "length", "repetition"}:
@@ -58,12 +120,12 @@ def result_fields(response, max_tokens):
     return final or "", choice["finish_reason"], completion, reasoning
 
 
-def run_text(suite, source, settings, endpoint, model, timeout, limit, output):
+def run_text(suite, source, settings, endpoint, model, timeout, limit, output, *, stream=False):
     cases, recipe = text_cases(source, suite)
     if limit is not None:
         cases = cases[:limit]
     output.mkdir(exist_ok=True)
-    records = asyncio.run(generate(suite, cases, recipe, settings, endpoint, model, timeout, output))
+    records = asyncio.run(generate(suite, cases, recipe, settings, endpoint, model, timeout, output, stream=stream))
     counts = Counter()
     for record in records:
         for metric, correct in record["scores"].items():
@@ -83,10 +145,13 @@ def run_text(suite, source, settings, endpoint, model, timeout, limit, output):
     }
 
 
-async def generate(suite, cases, recipe, settings, endpoint, model, timeout, output):
+async def generate(suite, cases, recipe, settings, endpoint, model, timeout, output, *, stream=False):
     token = os.environ.get("INTELBENCH_API_KEY")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     sampling = {key: value for key, value in settings.items() if key != "concurrency" and value is not None}
+
+    if stream:
+        sampling.update(stream=True, stream_options={"include_usage": True})
 
     async with httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(timeout, connect=min(timeout, 10))) as client:
         async def evaluate(case):
@@ -101,10 +166,18 @@ async def generate(suite, cases, recipe, settings, endpoint, model, timeout, out
                 return record
             start = time.monotonic()
             try:
-                response = await client.post(endpoint + "/chat/completions", json=payload)
-                response.raise_for_status()
-                raw = response.json()
+                url = endpoint + "/chat/completions"
+                if stream:
+                    async with client.stream("POST", url, json=payload) as response:
+                        response.raise_for_status()
+                        raw = await read_stream(response)
+                else:
+                    response = await client.post(url, json=payload)
+                    response.raise_for_status()
+                    raw = response.json()
                 final, finish, completion, reasoning = result_fields(raw, settings["max_tokens"])
+            except StreamError as exc:
+                raise ValueError(f"{suite}/{item} failed: {exc}") from None
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
                 status = f" (HTTP {exc.response.status_code})" if isinstance(exc, httpx.HTTPStatusError) else ""
                 raise ValueError(f"{suite}/{item} failed: {exc.__class__.__name__}{status}") from None

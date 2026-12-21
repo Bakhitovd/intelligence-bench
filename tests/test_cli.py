@@ -17,6 +17,12 @@ from intelbench.data import text_cases
 
 class LocalEndpointTest(unittest.TestCase):
     def test_three_suites_and_resume(self):
+        self.run_suites(False)
+
+    def test_streaming_three_suites_and_resume(self):
+        self.run_suites(True)
+
+    def run_suites(self, stream):
         cache = Path(".intelbench/data")
         if not all((cache / suite).is_dir() for suite in (GSM8K, GPQA, AIRLINE)):
             self.skipTest("Run intelbench prepare first")
@@ -37,6 +43,8 @@ class LocalEndpointTest(unittest.TestCase):
                     self.send_error(401)
                     return
                 calls["http"] += 1
+                if "complete_response" in body:
+                    calls["leaked_parameter"] += 1
                 last_message = body["messages"][-1]
                 prompt = last_message.get("content")
                 finish = "stop"
@@ -68,6 +76,40 @@ class LocalEndpointTest(unittest.TestCase):
                         "completion_tokens_details": {"reasoning_tokens": 9},
                     },
                 }).encode()
+                if body.get("stream"):
+                    calls["stream"] += 1
+                    obj = json.loads(raw)
+                    obj["object"] = "chat.completion.chunk"
+                    usage = obj.pop("usage")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b": heartbeat\r\n\r\n")
+
+                    def emit(choices, **extra):
+                        data = json.dumps({**obj, "choices": choices, **extra})
+                        self.wfile.write(f"data: {data}\n\n".encode())
+
+                    def delta(value, reason=None):
+                        emit([{"index": 0, "delta": value, "finish_reason": reason}])
+
+                    delta({"role": "assistant", "content": None})
+                    if finish == "tool_calls":
+                        tool = message["tool_calls"][0]
+                        arguments = tool["function"]["arguments"]
+                        tool["function"]["arguments"] = arguments[:8]
+                        delta({"tool_calls": [{"index": 0, **tool}]})
+                        delta({"tool_calls": [{"index": 0, "function": {"arguments": arguments[8:]}}]})
+                    else:
+                        delta({"reasoning_content": "thinking"})
+                        delta({"content": message["content"][:5]})
+                        delta({"content": message["content"][5:]})
+                    delta({}, finish)
+                    if body.get("stream_options", {}).get("include_usage"):
+                        calls["usage"] += 1
+                        emit([], usage=usage)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -90,6 +132,9 @@ class LocalEndpointTest(unittest.TestCase):
                 "--simulator-model", "fixture/user", "--output", str(output), "--limit", "1", "--timeout", "10",
             ]
 
+            if stream:
+                command.append("--stream")
+
             def invoke(*extra):
                 return subprocess.run(command + list(extra), env=environment, timeout=100,
                                       text=True, capture_output=True)
@@ -104,6 +149,13 @@ class LocalEndpointTest(unittest.TestCase):
             self.assertEqual(document["suites"][GPQA]["metrics"]["accuracy"]["correct"], 1)
             self.assertEqual(calls["tools"], 1)
             self.assertGreater(calls["simulator"], 0)
+            self.assertEqual(calls["stream"], calls["http"] if stream else 0)
+            self.assertEqual(calls["usage"], calls["stream"])
+            self.assertEqual(calls["leaked_parameter"], 0)
+            airline = document["suites"][AIRLINE]
+            self.assertEqual(airline["observed_model_calls_by_role"], airline["model_calls_with_token_usage_by_role"])
+            self.assertEqual(document["suites"][GPQA]["responses_with_reasoning"], 1)
+            self.assertEqual(json.loads((output / "manifest.json").read_text())["run"]["stream"], stream)
             for artifact in output.rglob("*.json"):
                 for secret in keys.values():
                     self.assertNotIn(secret, artifact.read_text())

@@ -32,6 +32,14 @@ For an authenticated endpoint, set the environment variable `INTELBENCH_API_KEY`
 
 The default protocol sends GLM-style `reasoning_effort` and, for Airline, `chat_template_kwargs.clear_thinking`. For an endpoint that needs other effort values, override the relevant per-suite settings. Use JSON `null` to omit an effort field and its associated Airline chat-template options. Airline requires tool-calling support. A provider may report reasoning token usage, which the harness records when returned.
 
+## Streaming through a proxy
+
+Add `--stream` to the run command to request OpenAI-compatible Server-Sent Events for GSM8K, GPQA and both Airline roles. The default uses ordinary JSON responses. Streaming requests include `stream_options.include_usage`. The text suites assemble final content separately from reasoning and require a finish reason and `[DONE]` before saving a case. Airline uses LiteLLM to assemble each turn, including tool calls.
+
+Streaming can help with HTTP 524 when the endpoint sends chunks promptly and the proxy forwards them. A long wait for the first chunk or buffering can still trigger a timeout. Check the route with `--stream --limit 1` in a separate smoke directory.
+
+Use a fresh output directory when switching transport or updating the runner. Resume an interrupted streaming run by repeating the same command with both `--stream` and `--resume`.
+
 ## Initial protocol
 
 | Suite | Cases | Defaults | Metrics |
