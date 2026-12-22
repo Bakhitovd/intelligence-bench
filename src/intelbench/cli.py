@@ -77,6 +77,8 @@ def make_manifest(args, suites):
         }
         if suite == AIRLINE:
             protocol["simulator"] = {k: simulator[k] for k in ("model", "revision")}
+        else:
+            protocol["answer_extraction"] = "final-after-inline-thinking-v1"
         protocol["protocol_id"] = fingerprint(protocol)
         protocols[suite] = protocol
     versions = {}

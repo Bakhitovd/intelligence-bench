@@ -29,6 +29,17 @@ class StreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result_fields(raw, 100), ("", "length", None, None))
         self.assertEqual(raw["choices"][0]["message"]["reasoning"], "The answer is B")
 
+    async def test_inline_reasoning_is_never_scored_as_final(self):
+        for content, expected in [
+            ("Q: answer is A</think> The answer is B", "The answer is B"),
+            ("<think>The answer is C", ""),
+            ("The answer is D", "The answer is D"),
+        ]:
+            body = event({"content": content}, "length") + "data: [DONE]\n\n"
+            raw = await read_stream(response(body))
+            self.assertEqual(result_fields(raw, 100)[0], expected)
+            self.assertEqual(raw["choices"][0]["message"]["content"], content)
+
     async def test_gateway_retries_are_bounded(self):
         for status, attempts in [(502, 4), (503, 4), (504, 4), (524, 4), (401, 1)]:
             requests = []

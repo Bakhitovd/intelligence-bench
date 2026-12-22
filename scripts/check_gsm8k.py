@@ -7,7 +7,7 @@ from pathlib import Path
 
 from intelbench.core import GSM8K, read_json
 from intelbench.data import text_cases, validate
-from intelbench.text import score_gsm8k
+from intelbench.text import final_answer, score_gsm8k
 
 
 def audit(output, data_dir):
@@ -18,7 +18,9 @@ def audit(output, data_dir):
     counts = Counter()
     finishes = Counter()
     correct = Counter()
-    trimmed_correct = Counter()
+    saved_correct = Counter()
+    tagged_correct = Counter()
+    changed = 0
     for item, _, answer in cases[:protocol["expected"]]:
         path = output / GSM8K / f"{item}.json"
         if not path.exists():
@@ -35,14 +37,31 @@ def audit(output, data_dir):
         counts["question_marker_in_content"] += "Q:" in content
         counts["answer_phrase"] += "The answer is " in content
         counts["replacement_character"] += "\ufffd" in content
-        scores = score_gsm8k(message.get("content") or "", answer, recipe)
-        counts["score_disagreements"] += scores != record["scores"]
+        final = final_answer(content)
+        tagged = "</think>" in content
+        counts["q_before_think_end"] += tagged and "Q:" in content.rsplit("</think>", 1)[0]
+        counts["length_without_think_end"] += record["finish"] == "length" and not tagged
+        counts["empty_after_extraction"] += not final
+        counts["replacement_in_tagged_final"] += tagged and "\ufffd" in final
+        scores = score_gsm8k(final, answer, recipe)
+        changed += scores != record["scores"]
+        saved_correct.update(record["scores"])
         correct.update(scores)
-        trimmed_correct.update(score_gsm8k(content.rsplit("</think>", 1)[-1].strip(), answer, recipe))
+        if tagged:
+            tagged_correct.update(scores)
     if not counts["saved"]:
         raise ValueError("No saved GSM8K cases found")
-    return {"counts": dict(counts), "finish": dict(finishes), "rescored_correct": dict(correct),
-            "diagnostic_only_after_think_tag": dict(trimmed_correct)}
+
+    def metrics(totals):
+        return {name: {"correct": totals[name], "total": counts["saved"], "score": totals[name] / counts["saved"]}
+                for name in correct}
+
+    report = {"counts": dict(counts), "expected": protocol["expected"], "finish": dict(finishes),
+              "changed_cases": changed, "original": metrics(saved_correct), "rescored": metrics(correct)}
+    if counts["inline_think_end"]:
+        # Some templates omit the opening tag. A truncated reasoning trace may look like plain text.
+        report["diagnostic_missing_end_scored_wrong"] = metrics(tagged_correct)
+    return report
 
 
 if __name__ == "__main__":

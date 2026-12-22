@@ -14,6 +14,14 @@ from .core import GSM8K, fingerprint, now, read_json, write_json
 from .data import text_cases
 
 
+def final_answer(content):
+    """Some templates supply the opening tag in the prompt, leaving only the closing tag."""
+    final = content.rsplit("</think>", 1)[-1]
+    if "<think>" in final:
+        return ""
+    return final.strip()
+
+
 def score_gsm8k(final, target, recipe):
     """Apply the pinned lm-eval regex filters and numeric normalization."""
     for stop in recipe["generation_kwargs"]["until"]:
@@ -122,7 +130,7 @@ def result_fields(response, max_tokens):
         raise ValueError("Invalid completion token count")
     if reasoning is not None and (type(reasoning) is not int or completion is None or not 0 <= reasoning <= completion):
         raise ValueError("Invalid reasoning token count")
-    return final or "", choice["finish_reason"], completion, reasoning
+    return final_answer(final or ""), choice["finish_reason"], completion, reasoning
 
 
 def run_text(suite, source, settings, endpoint, model, timeout, limit, output, *, stream=False):

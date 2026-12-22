@@ -56,7 +56,7 @@ class LocalEndpointTest(unittest.TestCase):
                 finish = "stop"
                 message = {"role": "assistant"}
                 if isinstance(prompt, str) and prompt in final_text:
-                    message["content"] = final_text[prompt]
+                    message["content"] = "<think>Q: The answer is 99999.</think> " + final_text[prompt]
                 elif model == "fixture/user":
                     calls["simulator"] += 1
                     message["content"] = (
