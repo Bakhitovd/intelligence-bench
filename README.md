@@ -40,7 +40,9 @@ Streaming can help with HTTP 524 when the endpoint sends chunks promptly and the
 
 Use a fresh output directory when switching transport or updating the runner. Resume an interrupted streaming run by repeating the same command with both `--stream` and `--resume`.
 
-GSM8K and GPQA retry HTTP 502, 503, 504 and 524 responses after 2, 5 and 15 seconds. Retries repeat the same request and leave other workers running. Diagnostics include UTC time and the Cloudflare Ray ID when available. Successful cases record prior gateway failures and elapsed time including backoff. The suite summary counts retries for saved cases. If retries run out, repeat the command with `--resume` on the same runner version. A gateway failure can leave the original generation running on the server.
+GSM8K and GPQA retry HTTP 502, 503, 504 and 524 responses, remote protocol errors, read errors and streams that close before `[DONE]` after 2, 5 and 15 seconds. Each retry discards the partial response. Retries repeat the same request and leave other workers running. Diagnostics include UTC time and the Cloudflare Ray ID when available. Successful cases record prior gateway failures and elapsed time including backoff. The suite summary counts retries for saved cases. If retries run out, repeat the command with `--resume` on the same runner version. A gateway failure can leave the original generation running on the server.
+
+To inspect an unexpectedly low GSM8K score, run `uv run --locked --extra airline python scripts/check_gsm8k.py artifacts/galaxy-glm53-v1` with the original output directory. This reads saved responses and reports aggregate counts, including empty answers, score disagreements and a diagnostic extraction after an inline `</think>` tag. It makes no model requests and leaves official scores intact.
 
 ## Initial protocol
 

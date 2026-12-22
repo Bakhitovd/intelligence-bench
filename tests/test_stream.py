@@ -44,3 +44,23 @@ class StreamTest(unittest.IsolatedAsyncioTestCase):
                         await request_completion(client, "http://localhost/chat/completions", {"seed": 42}, "case")
                     self.assertEqual(sleep.await_count, attempts - 1)
                     self.assertEqual(requests, [b'{"seed":42}'] * attempts)
+
+    async def test_interrupted_stream_discards_partial_text(self):
+        class Interrupted(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield event({"content": "partial"}).encode()
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        headers = {"content-type": "text/event-stream", "cf-ray": "abcd-YYZ"}
+        replies = iter([
+            httpx.Response(200, headers=headers, stream=Interrupted()),
+            response(event({"content": "truncated"})),
+            response(event({"content": "complete"}, "stop") + "data: [DONE]\n\n"),
+        ])
+        transport = httpx.MockTransport(lambda request: next(replies))
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch("intelbench.text.asyncio.sleep"):
+                raw, failures = await request_completion(client, "http://localhost/chat", {"stream": True}, "case")
+        self.assertEqual(raw["choices"][0]["message"]["content"], "complete")
+        self.assertEqual([f["error"] for f in failures], ["RemoteProtocolError", "IncompleteStream"])
+        self.assertEqual(failures[0]["cf_ray"], "abcd-YYZ")

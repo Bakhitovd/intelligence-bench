@@ -47,6 +47,10 @@ class CompletionError(ValueError):
     """A protocol failure with a safe message for the CLI."""
 
 
+class IncompleteStream(CompletionError):
+    """The response ended without a complete SSE sequence."""
+
+
 async def events(response):
     """HTTPX handles UTF-8 and line breaks across network reads."""
     data = []
@@ -101,7 +105,7 @@ async def read_stream(response):
                     raise CompletionError("Invalid text fragment")
                 values.append(delta[key])
         finish = choice.get("finish_reason")
-    raise CompletionError("Stream ended before [DONE]")
+    raise IncompleteStream("Stream ended before [DONE]")
 
 
 def result_fields(response, max_tokens):
@@ -139,6 +143,7 @@ def run_text(suite, source, settings, endpoint, model, timeout, limit, output, *
                     for key, count in counts.items()},
         "finish_reasons": dict(Counter(row["finish"] for row in records)),
         "length_stops": len(length_stops),
+        "empty_final_answers": sum(row["final_empty"] for row in records),
         "empty_final_at_length_stop": sum(row["final_empty"] for row in length_stops),
         "at_requested_limit": sum(row["completion_tokens"] == settings["max_tokens"] for row in length_stops),
         "reasoning_tokens_reported": sum(row["reasoning_tokens"] is not None for row in records),
@@ -151,9 +156,10 @@ RETRY_DELAYS = (2, 5, 15)
 
 
 async def request_completion(client, url, payload, case):
-    """Retry transient gateway failures before any completion has been received."""
+    """Retry each interrupted request from scratch, discarding all partial deltas."""
     failures = []
     while True:
+        response = None
         try:
             if payload.get("stream"):
                 async with client.stream("POST", url, json=payload) as response:
@@ -166,14 +172,18 @@ async def request_completion(client, url, payload, case):
             status = exc.response.status_code
             if status not in {502, 503, 504, 524}:
                 raise
-            ray = exc.response.headers.get("cf-ray", "")
             failure = {"utc": now(), "status": status}
+            detail = f"HTTP {status}"
+        except (httpx.RemoteProtocolError, httpx.ReadError, IncompleteStream) as exc:
+            detail = type(exc).__name__
+            failure = {"utc": now(), "error": detail}
+        detail += f" at {failure['utc']}"
+        if response is not None:
+            ray = response.headers.get("cf-ray", "")
             if re.fullmatch(r"[0-9A-Fa-f]+(?:-[A-Za-z]+)?", ray):
                 failure["cf_ray"] = ray
-            failures.append(failure)
-        detail = f"HTTP {status} at {failure['utc']}"
-        if "cf_ray" in failure:
-            detail += f" CF-Ray {ray}"
+                detail += f" CF-Ray {ray}"
+        failures.append(failure)
         if len(failures) > len(RETRY_DELAYS):
             raise CompletionError(f"{detail}, exhausted {len(RETRY_DELAYS)} retries. Repeat with --resume.")
         delay = RETRY_DELAYS[len(failures) - 1]
